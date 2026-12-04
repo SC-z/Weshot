@@ -67,15 +67,15 @@ struct ScrollStitcherRegressionTests {
                 ? (255, 255, 255)
                 : self.patternPixel(x: x, y: y - header)
         }
-        let stitcher = ScrollStitcher()
-        let pair = try stitcher.stitch([first, second])
-        let incremental = try stitcher.append(third, to: pair.image, previous: second)
-        let batch = try stitcher.stitch([first, second, third])
+        let session = try ScrollStitchSession(first: first)
+        try session.append(second)
+        let incrementalOverlap = try session.append(third)
+        let batch = try ScrollStitcher().stitch([first, second, third])
 
         #expect(batch.overlaps.map(\.pixels) == [height - distance, height - distance])
-        #expect(incremental.overlaps.map(\.pixels) == [height - distance])
+        #expect(incrementalOverlap.pixels == height - distance)
         #expect((batch.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
-        #expect((incremental.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
+        #expect((try session.makeImage().dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
     }
 
     @Test("Scrolling upward cannot append unrelated rows")
@@ -144,15 +144,19 @@ struct ScrollStitcherRegressionTests {
             func changed(_ value: UInt8) -> UInt8 { value == 255 ? 254 : value + 1 }
             return (changed(color.red), changed(color.green), changed(color.blue))
         }
-        let stitcher = ScrollStitcher()
-        let pair = try stitcher.stitch([previous, next])
+        let session = try ScrollStitchSession(first: previous)
+        try session.append(next)
+        let before = try session.makeImage()
 
         do {
-            _ = try stitcher.append(changed, to: pair.image, previous: next)
+            try session.append(changed)
             Issue.record("A stationary viewport added rows after the image grew.")
         } catch {
-            #expect(error as? ScrollStitcherError == .noNewContent(frameIndex: 1))
+            #expect(error as? ScrollStitcherError == .noNewContent(frameIndex: 2))
         }
+        // A rejected frame must leave the session untouched.
+        #expect(session.frameCount == 2)
+        #expect((try session.makeImage().dataProvider!.data! as Data) == (before.dataProvider!.data! as Data))
     }
 
     @Test("A one-level pixel change cannot choose between repeated rows")

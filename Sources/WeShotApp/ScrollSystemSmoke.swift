@@ -120,10 +120,7 @@ enum ScrollSystemSmokeRunner {
             signatures.append(signature)
         }
 
-        var stitched = frames[0]
-        for (previous, frame) in zip(frames, frames.dropFirst()) {
-            stitched = try await CoreServiceBridge.appendScrollFrame(frame, to: stitched, previous: previous)
-        }
+        let stitched = try await CoreServiceBridge.stitch(frames: frames)
         guard let first = frames.first,
               stitched.width == first.width,
               stitched.height == first.height + Int((offsets.last ?? 0) * screen.backingScaleFactor)

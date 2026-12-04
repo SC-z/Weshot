@@ -41,14 +41,18 @@ enum CoreServiceBridge {
         return output.image
     }
 
-    static func appendScrollFrame(_ next: CGImage, to image: CGImage, previous: CGImage) async throws -> CGImage {
+    /// Appends `next` to `session`, starting one from `first` when there is none yet.
+    static func appendScrollFrame(
+        _ next: CGImage, to session: ScrollStitchSession?, first: CGImage
+    ) async throws -> (session: ScrollStitchSession, image: CGImage) {
         let next = SendableCGImage(next)
-        let image = SendableCGImage(image)
-        let previous = SendableCGImage(previous)
-        let output = try await Task.detached(priority: .userInitiated) {
-            SendableCGImage(try ScrollStitcher().append(next.image, to: image.image, previous: previous.image).image)
+        let first = SendableCGImage(first)
+        let (session, output) = try await Task.detached(priority: .userInitiated) {
+            let session = try session ?? ScrollStitchSession(first: first.image)
+            try session.append(next.image)
+            return (session, SendableCGImage(try session.makeImage()))
         }.value
-        return output.image
+        return (session, output.image)
     }
 }
 

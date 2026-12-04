@@ -109,70 +109,23 @@ public struct ScrollStitcher: Sendable {
         return try estimateOverlap(first, second, frameIndex: 1, fixedRows: Self.fixedRows(first, second))
     }
 
-    /// Appends one viewport using the last accepted viewport for alignment.
-    public func append(_ next: CGImage, to image: CGImage, previous: CGImage) throws -> ScrollStitchResult {
-        try validateConfiguration()
-        for frame in [previous, next] where frame.width != image.width {
-            throw ScrollStitcherError.widthMismatch(frameIndex: 1, expected: image.width, actual: frame.width)
-        }
-        guard image.height >= previous.height else {
-            throw ScrollStitcherError.invalidConfiguration("累计图高度小于上一张原始截图。")
-        }
-        let output = try Self.rgbaImage(from: image, frameIndex: 0)
-        let first = image === previous ? output : try Self.rgbaImage(from: previous, frameIndex: 0)
-        let second = try Self.rgbaImage(from: next, frameIndex: 1)
-        var pixels = output.pixels
-        var height = output.height
-        let overlap = try appendRows(first, second, frameIndex: 1, pixels: &pixels, totalHeight: &height)
-        guard let result = Self.makeImage(pixels: pixels, width: image.width, height: height) else {
-            throw ScrollStitcherError.outputCreationFailed
-        }
-        return ScrollStitchResult(image: result, overlaps: [overlap])
-    }
-
     public func stitch(_ frames: [CGImage]) throws -> ScrollStitchResult {
-        try validateConfiguration()
         guard let firstFrame = frames.first else {
             throw ScrollStitcherError.emptyFrames
         }
-
-        let expectedWidth = firstFrame.width
-        for (index, frame) in frames.enumerated().dropFirst() where frame.width != expectedWidth {
+        for (index, frame) in frames.enumerated().dropFirst() where frame.width != firstFrame.width {
             throw ScrollStitcherError.widthMismatch(
                 frameIndex: index,
-                expected: expectedWidth,
+                expected: firstFrame.width,
                 actual: frame.width
             )
         }
-
-        let converted = try frames.enumerated().map { index, frame in
-            try Self.rgbaImage(from: frame, frameIndex: index)
-        }
-        var pixels = converted[0].pixels
-        var totalHeight = converted[0].height
-        var overlaps: [ScrollOverlap] = []
-        for index in 1 ..< converted.count {
-            let overlap = try appendRows(
-                converted[index - 1],
-                converted[index],
-                frameIndex: index,
-                pixels: &pixels,
-                totalHeight: &totalHeight
-            )
-            overlaps.append(overlap)
-        }
-
-        guard let image = Self.makeImage(
-            pixels: pixels,
-            width: expectedWidth,
-            height: totalHeight
-        ) else {
-            throw ScrollStitcherError.outputCreationFailed
-        }
-        return ScrollStitchResult(image: image, overlaps: overlaps)
+        let session = try ScrollStitchSession(first: firstFrame, stitcher: self)
+        let overlaps = try frames.dropFirst().map { try session.append($0) }
+        return ScrollStitchResult(image: try session.makeImage(), overlaps: overlaps)
     }
 
-    private func appendRows(
+    fileprivate func appendRows(
         _ previous: RGBAImage, _ next: RGBAImage, frameIndex: Int,
         pixels: inout [UInt8], totalHeight: inout Int
     ) throws -> ScrollOverlap {
@@ -195,7 +148,7 @@ public struct ScrollStitcher: Sendable {
         return overlap
     }
 
-    private func validateConfiguration() throws {
+    fileprivate func validateConfiguration() throws {
         guard configuration.minimumOverlapPixels > 0 else {
             throw ScrollStitcherError.invalidConfiguration("最小重叠必须大于 0。")
         }
@@ -369,50 +322,42 @@ public struct ScrollStitcher: Sendable {
         var edgeDifference: UInt64 = 0
         var edgeChannelCount: UInt64 = 0
 
-        for rowSample in 0 ..< rowCount {
-            let row = fixedRows.top + Self.samplePosition(
-                sample: rowSample,
-                count: rowCount,
-                extent: comparableRows
-            )
-            let previousRow = previous.height - overlap + row
-            let nextRow = row
-
-            for columnSample in 0 ..< sampledColumns {
-                let column = Self.samplePosition(
-                    sample: columnSample,
-                    count: sampledColumns,
-                    extent: previous.width
+        let columns = (0 ..< sampledColumns).map {
+            Self.samplePosition(sample: $0, count: sampledColumns, extent: previous.width)
+        }
+        // Hot loop: unchecked buffers and precomputed edge maps; indices stay in bounds by construction.
+        previous.pixels.withUnsafeBufferPointer { previousPixels in
+        next.pixels.withUnsafeBufferPointer { nextPixels in
+        previous.edges.withUnsafeBufferPointer { previousEdges in
+        next.edges.withUnsafeBufferPointer { nextEdges in
+            for rowSample in 0 ..< rowCount {
+                let row = fixedRows.top + Self.samplePosition(
+                    sample: rowSample,
+                    count: rowCount,
+                    extent: comparableRows
                 )
-                let previousOffset = (previousRow * previous.width + column) * 4
-                let nextOffset = (nextRow * next.width + column) * 4
+                let previousRowStart = (previous.height - overlap + row) * previous.width
+                let nextRowStart = row * next.width
 
-                let previousLeft = previousOffset - (column > 0 ? 4 : 0)
-                let nextLeft = nextOffset - (column > 0 ? 4 : 0)
-                let previousAbove = previousOffset - (previousRow > 0 ? previous.width * 4 : 0)
-                let nextAbove = nextOffset - (nextRow > 0 ? next.width * 4 : 0)
-                var difference: UInt64 = 0
-                var isEdge = false
-                for channel in 0 ..< 3 {
-                    let first = Int(previous.pixels[previousOffset + channel])
-                    let second = Int(next.pixels[nextOffset + channel])
-                    difference += UInt64(abs(first - second))
-                    if !isEdge {
-                        isEdge = abs(first - Int(previous.pixels[previousLeft + channel])) > 8
-                            || abs(second - Int(next.pixels[nextLeft + channel])) > 8
-                            || abs(first - Int(previous.pixels[previousAbove + channel])) > 8
-                            || abs(second - Int(next.pixels[nextAbove + channel])) > 8
+                for column in columns {
+                    let previousIndex = previousRowStart + column
+                    let nextIndex = nextRowStart + column
+                    let previousOffset = previousIndex * 4
+                    let nextOffset = nextIndex * 4
+                    var difference = 0
+                    for channel in 0 ..< 3 {
+                        difference += abs(Int(previousPixels[previousOffset + channel]) - Int(nextPixels[nextOffset + channel]))
+                    }
+                    totalDifference += UInt64(difference)
+                    channelCount += 3
+                    // White margins cannot dilute disagreement between text or other content edges.
+                    if previousEdges[previousIndex] || nextEdges[nextIndex] {
+                        edgeDifference += UInt64(difference)
+                        edgeChannelCount += 3
                     }
                 }
-                totalDifference += difference
-                channelCount += 3
-                // White margins cannot dilute disagreement between text or other content edges.
-                if isEdge {
-                    edgeDifference += difference
-                    edgeChannelCount += 3
-                }
             }
-        }
+        }}}}
 
         let mean = channelCount == 0 ? .infinity : Double(totalDifference) / Double(channelCount)
         let edgeMean = edgeChannelCount == 0 ? mean : Double(edgeDifference) / Double(edgeChannelCount)
@@ -442,13 +387,41 @@ public struct ScrollStitcher: Sendable {
 
     private static let maximumVerifiedCandidates = 4
 
-    private struct RGBAImage {
+    fileprivate struct RGBAImage {
         let width: Int
         let height: Int
         let pixels: [UInt8]
+        /// True where any RGB channel differs by more than 8 from the left or upper neighbour.
+        let edges: [Bool]
+
+        init(width: Int, height: Int, pixels: [UInt8]) {
+            self.width = width
+            self.height = height
+            self.pixels = pixels
+            var edges = [Bool](repeating: false, count: width * height)
+            pixels.withUnsafeBufferPointer { p in
+                edges.withUnsafeMutableBufferPointer { e in
+                    for y in 0 ..< height {
+                        for x in 0 ..< width {
+                            let offset = (y * width + x) * 4
+                            let left = x > 0 ? offset - 4 : offset
+                            let above = y > 0 ? offset - width * 4 : offset
+                            for channel in 0 ..< 3 {
+                                let value = Int(p[offset + channel])
+                                if abs(value - Int(p[left + channel])) > 8 || abs(value - Int(p[above + channel])) > 8 {
+                                    e[y * width + x] = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.edges = edges
+        }
     }
 
-    private static func rgbaImage(from image: CGImage, frameIndex: Int) throws -> RGBAImage {
+    fileprivate static func rgbaImage(from image: CGImage, frameIndex: Int) throws -> RGBAImage {
         let width = image.width
         let height = image.height
         let rowBytes = try rowByteCount(width: width)
@@ -478,7 +451,7 @@ public struct ScrollStitcher: Sendable {
         return RGBAImage(width: width, height: height, pixels: pixels)
     }
 
-    private static func makeImage(pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+    fileprivate static func makeImage(pixels: [UInt8], width: Int, height: Int) -> CGImage? {
         let rowBytes = width * 4
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
         return CGImage(
@@ -505,4 +478,47 @@ public struct ScrollStitcher: Sendable {
     private static let rgbaBitmapInfo = CGBitmapInfo(
         rawValue: CGImageAlphaInfo.premultipliedLast.rawValue
     ).union(.byteOrder32Big)
+}
+
+/// Stitches frames one at a time. Each append converts only the new frame and
+/// grows one buffer, so a long capture costs O(total) rather than O(total²).
+/// Not thread-safe: callers must serialize appends.
+public final class ScrollStitchSession: @unchecked Sendable {
+    private let stitcher: ScrollStitcher
+    private var previous: ScrollStitcher.RGBAImage
+    private var pixels: [UInt8]
+    private var height: Int
+    public private(set) var frameCount = 1
+
+    public init(first: CGImage, stitcher: ScrollStitcher = ScrollStitcher()) throws {
+        try stitcher.validateConfiguration()
+        let image = try ScrollStitcher.rgbaImage(from: first, frameIndex: 0)
+        self.stitcher = stitcher
+        previous = image
+        pixels = image.pixels
+        height = image.height
+    }
+
+    /// Appends the rows `next` reveals. On error nothing changes, so the caller
+    /// can drop the frame and retry against the last accepted one.
+    @discardableResult
+    public func append(_ next: CGImage) throws -> ScrollOverlap {
+        guard next.width == previous.width else {
+            throw ScrollStitcherError.widthMismatch(frameIndex: frameCount, expected: previous.width, actual: next.width)
+        }
+        let converted = try ScrollStitcher.rgbaImage(from: next, frameIndex: frameCount)
+        let overlap = try stitcher.appendRows(
+            previous, converted, frameIndex: frameCount, pixels: &pixels, totalHeight: &height
+        )
+        previous = converted
+        frameCount += 1
+        return overlap
+    }
+
+    public func makeImage() throws -> CGImage {
+        guard let image = ScrollStitcher.makeImage(pixels: pixels, width: previous.width, height: height) else {
+            throw ScrollStitcherError.outputCreationFailed
+        }
+        return image
+    }
 }

@@ -245,6 +245,7 @@ final class CaptureCoordinator: NSObject {
     private var scrollFinishTask: Task<Void, Never>?
     private var scrollPreviewTask: Task<Void, Never>?
     private var scrollPreviewImage: CGImage?
+    private var scrollStitchSession: ScrollStitchSession?
 
     func startCapture() {
         guard overlays.isEmpty, !captureInProgress else { return }
@@ -488,9 +489,9 @@ final class CaptureCoordinator: NSObject {
         captureScrollFrameTick()
     }
 
-    private func captureScrollFrameTick() {
+    private func captureScrollFrameTick(settling: Bool = false) {
         guard !scrollCaptureInFlight,
-              scrollFinishTask == nil,
+              settling || scrollFinishTask == nil,
               scrollPreviewTask == nil,
               let sessionID = scrollSessionID,
               let overlay = scrollingOverlay,
@@ -540,20 +541,16 @@ final class CaptureCoordinator: NSObject {
 
         stopScrollTimer()
         scrollControl?.finishButton.isEnabled = false
-        // Capture one settled frame at the moment the user presses Finish. If a
-        // timer-driven capture is already running, wait for that exact frame.
-        if scrollCaptureTask == nil, overlay.canCaptureAnotherScrollFrame {
-            captureScrollFrameTick()
-        }
-        let pendingCapture = scrollCaptureTask
         let task = Task { @MainActor [weak self, weak overlay] in
-            if let pendingCapture { await pendingCapture.value }
-            if let pendingPreview = self?.scrollPreviewTask { await pendingPreview.value }
-            guard let self, let overlay,
-                  !Task.isCancelled,
-                  self.scrollSessionID == sessionID,
-                  self.scrollingOverlay === overlay
-            else { return }
+            // Let in-flight capture/stitching land, then capture one settled frame of
+            // what is on screen now; a tick skipped while stitching would lose it.
+            await self?.waitForScrollWork()
+            guard let self, let overlay, self.isActiveScroll(overlay, sessionID: sessionID) else { return }
+            if overlay.canCaptureAnotherScrollFrame {
+                self.captureScrollFrameTick(settling: true)
+                await self.waitForScrollWork()
+                guard self.isActiveScroll(overlay, sessionID: sessionID) else { return }
+            }
 
             guard let result = self.scrollPreviewImage ?? overlay.scrollFramesForCompletion.first else {
                 self.cancelScrollingCapture()
@@ -573,30 +570,37 @@ final class CaptureCoordinator: NSObject {
         scrollFinishTask = task
     }
 
+    private func waitForScrollWork() async {
+        if let capture = scrollCaptureTask { await capture.value }
+        if let preview = scrollPreviewTask { await preview.value }
+    }
+
+    private func isActiveScroll(_ overlay: OverlayWindowController, sessionID: UUID) -> Bool {
+        !Task.isCancelled && scrollSessionID == sessionID && scrollingOverlay === overlay
+    }
+
     private func refreshScrollPreview(sessionID: UUID, overlay: OverlayWindowController) {
         guard scrollPreviewTask == nil,
               let newest = overlay.scrollFramesForCompletion.last
         else { return }
-        guard let current = scrollPreviewImage else {
+        guard scrollPreviewImage != nil else {
             scrollPreviewImage = newest
             scrollControl?.updatePreview(newest)
             scrollControl?.updateStatus("首帧已就绪，开始滚动")
             return
         }
-        guard let previous = overlay.scrollFramesForCompletion.dropLast().last else { return }
+        guard let first = overlay.scrollFramesForCompletion.first else { return }
+        let session = scrollStitchSession
         let task = Task { @MainActor [weak self, weak overlay] in
             defer {
                 if self?.scrollSessionID == sessionID { self?.scrollPreviewTask = nil }
             }
             do {
-                let result = try await CoreServiceBridge.appendScrollFrame(newest, to: current, previous: previous)
-                guard let self, let overlay,
-                      !Task.isCancelled,
-                      self.scrollSessionID == sessionID,
-                      self.scrollingOverlay === overlay
-                else { return }
-                self.scrollPreviewImage = result
-                self.scrollControl?.updatePreview(result)
+                let result = try await CoreServiceBridge.appendScrollFrame(newest, to: session, first: first)
+                guard let self, let overlay, self.isActiveScroll(overlay, sessionID: sessionID) else { return }
+                self.scrollStitchSession = result.session
+                self.scrollPreviewImage = result.image
+                self.scrollControl?.updatePreview(result.image)
                 self.scrollControl?.updateStatus("已拼接 \(overlay.scrollFrameCount) 帧")
             } catch {
                 guard let self, let overlay,
@@ -647,6 +651,7 @@ final class CaptureCoordinator: NSObject {
         scrollCaptureTask = nil
         scrollPreviewTask = nil
         scrollPreviewImage = nil
+        scrollStitchSession = nil
     }
 
     private func stopScrollCaptureUI() {
@@ -659,6 +664,7 @@ final class CaptureCoordinator: NSObject {
         scrollPreviewTask?.cancel()
         scrollPreviewTask = nil
         scrollPreviewImage = nil
+        scrollStitchSession = nil
         scrollFinishTask?.cancel()
         scrollFinishTask = nil
     }
