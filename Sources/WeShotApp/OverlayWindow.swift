@@ -43,7 +43,6 @@ final class OverlayWindowController: NSWindowController {
     var scrollFramesForCompletion: [CGImage] { overlayView.scrollFramesForCompletion }
     var scrollFrameCount: Int { overlayView.scrollFrameCount }
     var canCaptureAnotherScrollFrame: Bool { overlayView.canCaptureAnotherScrollFrame }
-    func discardLastScrollFrame() { overlayView.discardLastScrollFrame() }
     func markScrollLimitReached() { overlayView.markScrollLimitReached() }
     @discardableResult
     func scrollCaptureDidFinish(_ image: CGImage?, error: Error?) -> Bool {
@@ -1130,11 +1129,6 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             showTransientMessage("采集失败：\(error.localizedDescription)")
         }
         return false
-    }
-
-    func discardLastScrollFrame() {
-        guard scrollFrames.count > 1 else { return }
-        scrollFrames.removeLast()
     }
 
     /// The stitched image reached its memory cap; no further frames are taken.

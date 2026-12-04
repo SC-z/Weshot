@@ -1,5 +1,20 @@
 # Changelog / 更新日志
 
+## 2.0.5 - 2026-12-05
+
+- Long screenshots: scrolling back over captured content no longer interrupts, scrolling down again reconnects, and scrolling above the start adds content at the top.
+  长截图：回滚到已截内容不再中断，再往下滚自动接上，向上越过起点会补到顶部。
+- Long screenshots no longer stop as "interrupted" on real pages: the moving scrollbar, sticky-header shadows, and pages with lots of white space no longer break alignment.
+  长截图在真实页面上不再提示中断：滚动条移动、吸顶栏阴影、留白较多的页面不再导致无法对齐。
+- Capture the next frame while the previous one is stitching, so frames stay about 33 ms apart even during fast scrolling.
+  拼接上一帧的同时采集下一帧，快速滚动时帧间隔仍约 33 毫秒。
+- Capture long screenshots at 30 fps so fast scrolling is not lost; sticky bars with shadows are still recognized; stop with a clear message when the selection size changes.
+  长截图以 30 帧/秒采集，快速滑动不再丢图；带阴影的吸顶栏仍能识别；选区尺寸变化时停止并提示。
+- Capture the selection directly for a faster capture start; remove per-frame progress text.
+  直接采集选区，截图弹出更快；去掉逐帧进度提示。
+- Better language detection for OCR and translation of short or non-Chinese/English text.
+  改进短文本及非中英文文字的识别与翻译语言判断。
+
 ## 2.0.4 - 2026-11-12
 
 - Preserve the app icon's transparent background when packaging.

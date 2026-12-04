@@ -103,6 +103,29 @@ struct ScrollStitcherRegressionTests {
         #expect((result.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
     }
 
+    @Test("A moving overlay scrollbar thumb does not break a sticky header or a sparse page")
+    func scrollbarThumbIsTolerated() throws {
+        // Real WebKit frames failed on the first pair: the thumb moved inside the
+        // sticky header, so the header no longer counted as fixed, and on sparse
+        // content the thumb was most of the visible edges.
+        let width = 800, height = 600, header = 60
+        func page(_ x: Int, _ y: Int) -> (red: UInt8, green: UInt8, blue: UInt8) {
+            (y * 7919) % 1013 < 40 && (x + y * 13) % 50 < 30 ? (30, 30, 30) : (255, 255, 255)
+        }
+        func frame(_ offset: Int) -> CGImage {
+            makeImage(width: width, height: height) { x, y in
+                let thumb = offset / 4 + 20
+                if x >= 780, x < 794, y >= thumb, y < thumb + 100 { return (120, 120, 120) }
+                if y < header { return (40, 90, UInt8(140 + x % 40)) }
+                return page(x, y + offset)
+            }
+        }
+
+        let result = try ScrollStitcher().stitch([frame(0), frame(150), frame(300)])
+
+        #expect(result.image.height == height + 300)
+    }
+
     @Test("A changed frame size is reported instead of being stitched")
     func frameSizeChangeIsReported() throws {
         let session = try ScrollStitchSession(first: makePatternImage(width: 60, height: 160))

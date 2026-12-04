@@ -284,7 +284,10 @@ public struct ScrollStitcher: Sendable {
         if let equallyGood = verifiedCandidates.dropFirst().first(where: {
             // One 8-bit channel level is insufficient evidence to choose an alignment,
             // but a sliver (e.g. 18 rows against a 1200-row match) is no rival at all.
+            // Neither is a neighbour a pixel or two away: on smooth content (a gradient,
+            // blank space) it scores the same, and either choice looks identical.
             $0.meanAbsoluteError - best.meanAbsoluteError <= 1 && $0.pixels * 2 >= best.pixels
+                && abs($0.pixels - best.pixels) > 2
         }) {
             throw ScrollStitcherError.ambiguousOverlap(
                 frameIndex: frameIndex,
@@ -301,16 +304,48 @@ public struct ScrollStitcher: Sendable {
         overlap: Int,
         fixedRows: (top: Int, bottom: Int)
     ) -> Double {
-        let sampledRows = min(overlap, configuration.sampledRowsPerCandidate)
         let sampledColumns = min(previous.width, configuration.sampledColumns)
         return meanAbsoluteError(
             previous,
             next,
             overlap: overlap,
-            sampledRows: sampledRows,
+            rows: sampleRows(next, from: fixedRows.top, to: overlap - fixedRows.bottom),
             sampledColumns: sampledColumns,
             fixedRows: fixedRows
         )
+    }
+
+    /// Rows to score a candidate on. Prefers rows of `next` that hold content: on a
+    /// sparse page, evenly spaced rows mostly land on blank space, where every
+    /// shift scores alike and the true one can miss the verified shortlist.
+    private func sampleRows(_ next: RGBAImage, from lower: Int, to upper: Int) -> [Int] {
+        guard upper > lower else { return [] }
+        let count = min(upper - lower, configuration.sampledRowsPerCandidate)
+        let informative = next.contentRows
+        let first = Self.lowerBound(informative, lower)
+        let available = Self.lowerBound(informative, upper) - first
+        // Content rows first, however few: a handful of text lines on a blank page is
+        // all that tells shifts apart. Fill up with evenly spaced rows.
+        let picked = min(count, available)
+        var rows = (0 ..< picked).map {
+            informative[first + Self.samplePosition(sample: $0, count: picked, extent: available)]
+        }
+        let fill = count - picked
+        if fill > 0 {
+            rows += (0 ..< fill).map { lower + Self.samplePosition(sample: $0, count: fill, extent: upper - lower) }
+            rows.sort()
+        }
+        return rows
+    }
+
+    private static func lowerBound(_ sorted: [Int], _ value: Int) -> Int {
+        var low = 0
+        var high = sorted.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sorted[middle] < value { low = middle + 1 } else { high = middle }
+        }
+        return low
     }
 
     private func fullMeanAbsoluteError(
@@ -324,7 +359,7 @@ public struct ScrollStitcher: Sendable {
             previous,
             next,
             overlap: overlap,
-            sampledRows: overlap,
+            rows: Array(fixedRows.top ..< max(fixedRows.top, overlap - fixedRows.bottom)),
             sampledColumns: previous.width,
             fixedRows: fixedRows,
             abandonAbove: abandonAbove
@@ -335,24 +370,29 @@ public struct ScrollStitcher: Sendable {
         _ previous: RGBAImage,
         _ next: RGBAImage,
         overlap: Int,
-        sampledRows: Int,
+        rows: [Int],
         sampledColumns: Int,
         fixedRows: (top: Int, bottom: Int),
         abandonAbove: Double = .infinity
     ) -> Double {
-        let comparableRows = overlap - fixedRows.top - fixedRows.bottom
-        guard comparableRows > 0 else { return .infinity }
-        let rowCount = min(comparableRows, sampledRows)
+        let rowCount = rows.count
+        guard rowCount > 0 else { return .infinity }
         var totalDifference: UInt64 = 0
-        var channelCount: UInt64 = 0
         var edgeDifference: UInt64 = 0
         var edgeChannelCount: UInt64 = 0
 
         let columns = (0 ..< sampledColumns).map {
             Self.samplePosition(sample: $0, count: sampledColumns, extent: previous.width)
         }
-        // The result is at least totalDifference / all channels, so once that partial
-        // lower bound passes `abandonAbove` the final error is certain to exceed it.
+        // Per-column totals let the worst narrow band of columns be left out: the
+        // overlay scrollbar thumb moves on every frame, and on a sparse page it can
+        // be most of the visible edges. A wrong alignment differs across the width.
+        var columnDifference = [UInt64](repeating: 0, count: sampledColumns)
+        var columnEdgeDifference = [UInt64](repeating: 0, count: sampledColumns)
+        var columnEdgeCount = [UInt64](repeating: 0, count: sampledColumns)
+        let band = Self.scrollbarBand(width: previous.width)
+        // The result is at least (totalDifference - worst band) / all channels, so once
+        // that partial lower bound passes `abandonAbove` the final error must exceed it.
         let abandonDifference = abandonAbove * Double(rowCount * sampledColumns * 3)
         var abandoned = false
         // Hot loop: unchecked buffers and precomputed edge maps; indices stay in bounds by construction.
@@ -360,16 +400,15 @@ public struct ScrollStitcher: Sendable {
         next.pixels.withUnsafeBufferPointer { nextPixels in
         previous.edges.withUnsafeBufferPointer { previousEdges in
         next.edges.withUnsafeBufferPointer { nextEdges in
-            for rowSample in 0 ..< rowCount {
-                let row = fixedRows.top + Self.samplePosition(
-                    sample: rowSample,
-                    count: rowCount,
-                    extent: comparableRows
-                )
+        columns.withUnsafeBufferPointer { columns in
+        columnDifference.withUnsafeMutableBufferPointer { columnDifference in
+        columnEdgeDifference.withUnsafeMutableBufferPointer { columnEdgeDifference in
+        columnEdgeCount.withUnsafeMutableBufferPointer { columnEdgeCount in
+            for (rowSample, row) in rows.enumerated() {
                 let previousRowStart = (previous.height - overlap + row) * previous.width
                 let nextRowStart = row * next.width
 
-                for column in columns {
+                for (sample, column) in columns.enumerated() {
                     let previousIndex = previousRowStart + column
                     let nextIndex = nextRowStart + column
                     let previousOffset = previousIndex * 4
@@ -379,24 +418,58 @@ public struct ScrollStitcher: Sendable {
                         difference += abs(Int(previousPixels[previousOffset + channel]) - Int(nextPixels[nextOffset + channel]))
                     }
                     totalDifference += UInt64(difference)
-                    channelCount += 3
+                    columnDifference[sample] += UInt64(difference)
                     // White margins cannot dilute disagreement between text or other content edges.
                     if previousEdges[previousIndex] || nextEdges[nextIndex] {
                         edgeDifference += UInt64(difference)
                         edgeChannelCount += 3
+                        columnEdgeDifference[sample] += UInt64(difference)
+                        columnEdgeCount[sample] += 3
                     }
                 }
-                if Double(totalDifference) > abandonDifference {
-                    abandoned = true
-                    break
+                if Double(totalDifference) > abandonDifference, rowSample % 16 == 15 || rowSample == rowCount - 1 {
+                    let worst = Self.worstBand(columns, UnsafeBufferPointer(columnDifference), width: band).difference
+                    if Double(totalDifference - worst) > abandonDifference {
+                        abandoned = true
+                        break
+                    }
                 }
             }
-        }}}}
+        }}}}}}}}
         if abandoned { return .infinity }
 
-        let mean = channelCount == 0 ? .infinity : Double(totalDifference) / Double(channelCount)
-        let edgeMean = edgeChannelCount == 0 ? mean : Double(edgeDifference) / Double(edgeChannelCount)
+        let excluded = columns.withUnsafeBufferPointer { columns in
+            columnDifference.withUnsafeBufferPointer { Self.worstBand(columns, $0, width: band) }
+        }
+        let keptColumns = sampledColumns - (excluded.end - excluded.start)
+        guard keptColumns > 0 else { return .infinity }
+        let channelCount = UInt64(rowCount * keptColumns * 3)
+        let difference = totalDifference - excluded.difference
+        let edgeExcluded = columnEdgeDifference[excluded.start ..< excluded.end].reduce(0, +)
+        let edgeCountExcluded = columnEdgeCount[excluded.start ..< excluded.end].reduce(0, +)
+        let edgeChannels = edgeChannelCount - edgeCountExcluded
+        let mean = Double(difference) / Double(channelCount)
+        let edgeMean = edgeChannels == 0 ? mean : Double(edgeDifference - edgeExcluded) / Double(edgeChannels)
         return max(mean, edgeMean)
+    }
+
+    /// The run of sampled columns, at most `width` pixels wide, with the largest difference.
+    private static func worstBand(
+        _ columns: UnsafeBufferPointer<Int>, _ differences: UnsafeBufferPointer<UInt64>, width: Int
+    ) -> (start: Int, end: Int, difference: UInt64) {
+        var best = (start: 0, end: 0, difference: UInt64(0))
+        guard width > 0 else { return best }
+        var start = 0
+        var sum: UInt64 = 0
+        for end in 0 ..< columns.count {
+            sum += differences[end]
+            while columns[end] - columns[start] >= width {
+                sum -= differences[start]
+                start += 1
+            }
+            if sum > best.difference { best = (start, end + 1, sum) }
+        }
+        return best
     }
 
     private static func fixedRows(_ previous: RGBAImage, _ next: RGBAImage) -> (top: Int, bottom: Int) {
@@ -405,15 +478,18 @@ public struct ScrollStitcher: Sendable {
         // shortcut: detect unchanged edges within a quarter viewport, revisit for larger sticky panels.
         let limit = previous.height / 4
         // A sticky bar may change slightly as content passes under it (a shadow
-        // fading in), while a scrolled text row changes sharply somewhere.
+        // fading in), and the overlay scrollbar thumb moves across it on every
+        // frame. Allow both: small changes anywhere, large ones only within one
+        // narrow run of columns. A scrolled text row changes sharply across it.
+        let band = scrollbarBand(width: previous.width)
         func matches(_ row: Int) -> Bool {
-            var offset = row * rowBytes
-            let end = offset + rowBytes
-            while offset < end {
+            var first = -1
+            for column in 0 ..< previous.width {
+                let offset = row * rowBytes + column * 4
                 for channel in 0 ..< 3 where abs(Int(previous.pixels[offset + channel]) - Int(next.pixels[offset + channel])) > 40 {
-                    return false
+                    if first < 0, band > 0 { first = column } else if first < 0 || column - first >= band { return false }
+                    break
                 }
-                offset += 4
             }
             return true
         }
@@ -421,6 +497,12 @@ public struct ScrollStitcher: Sendable {
         while top < limit, matches(top) { top += 1 }
         var bottom = 0
         while bottom < limit, matches(previous.height - bottom - 1) { bottom += 1 }
+        // A sticky bar's soft shadow tints whatever content passes under it, so those
+        // rows differ in every frame. On smooth content (a gradient, blank space) they
+        // can be the only disagreement left; treat them as part of the bar.
+        let shadow = min(32, previous.height / 16)
+        if top > 0 { top = min(limit, top + shadow) }
+        if bottom > 0 { bottom = min(limit, bottom + shadow) }
         return (top, bottom)
     }
 
@@ -430,6 +512,12 @@ public struct ScrollStitcher: Sendable {
     }
 
     private static let maximumVerifiedCandidates = 4
+    /// Columns that may disagree without counting against a match: wider than a
+    /// macOS overlay scrollbar thumb at 2x, a small part of a real selection, and
+    /// none for tiny frames, where every column matters.
+    private static func scrollbarBand(width: Int) -> Int {
+        width >= 128 ? min(64, width / 8) : 0
+    }
 
     fileprivate struct RGBAImage {
         let width: Int
@@ -437,15 +525,19 @@ public struct ScrollStitcher: Sendable {
         let pixels: [UInt8]
         /// True where any RGB channel differs by more than 8 from the left or upper neighbour.
         let edges: [Bool]
+        /// Rows with a meaningful number of edge pixels, ascending.
+        let contentRows: [Int]
 
         init(width: Int, height: Int, pixels: [UInt8]) {
             self.width = width
             self.height = height
             self.pixels = pixels
             var edges = [Bool](repeating: false, count: width * height)
+            var rowEdges = [Int](repeating: 0, count: height)
             pixels.withUnsafeBufferPointer { p in
                 edges.withUnsafeMutableBufferPointer { e in
                     for y in 0 ..< height {
+                        var count = 0
                         for x in 0 ..< width {
                             let offset = (y * width + x) * 4
                             let left = x > 0 ? offset - 4 : offset
@@ -454,18 +546,31 @@ public struct ScrollStitcher: Sendable {
                                 let value = Int(p[offset + channel])
                                 if abs(value - Int(p[left + channel])) > 8 || abs(value - Int(p[above + channel])) > 8 {
                                     e[y * width + x] = true
+                                    count += 1
                                     break
                                 }
                             }
                         }
+                        rowEdges[y] = count
                     }
                 }
             }
             self.edges = edges
+            let minimumEdges = max(4, width / 200)
+            contentRows = (0 ..< height).filter { rowEdges[$0] >= minimumEdges }
         }
     }
 
-    fileprivate static func rgbaImage(from image: CGImage, frameIndex: Int) throws -> RGBAImage {
+    /// The RGB space to stitch `image` in: its own, so drawing it is a plain copy
+    /// (a conversion cost several times more) and the result keeps its colors.
+    fileprivate static func workingColorSpace(for image: CGImage) -> CGColorSpace {
+        if let space = image.colorSpace, space.model == .rgb { return space }
+        return CGColorSpaceCreateDeviceRGB()
+    }
+
+    fileprivate static func rgbaImage(
+        from image: CGImage, frameIndex: Int, colorSpace: CGColorSpace
+    ) throws -> RGBAImage {
         let width = image.width
         let height = image.height
         let rowBytes = try rowByteCount(width: width)
@@ -480,7 +585,7 @@ public struct ScrollStitcher: Sendable {
                 height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: rowBytes,
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: colorSpace,
                 bitmapInfo: rgbaBitmapInfo.rawValue
             ) else {
                 return false
@@ -495,7 +600,7 @@ public struct ScrollStitcher: Sendable {
         return RGBAImage(width: width, height: height, pixels: pixels)
     }
 
-    fileprivate static func makeImage(pixels: [UInt8], width: Int, height: Int) -> CGImage? {
+    fileprivate static func makeImage(pixels: [UInt8], width: Int, height: Int, colorSpace: CGColorSpace) -> CGImage? {
         let rowBytes = width * 4
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
         return CGImage(
@@ -504,7 +609,7 @@ public struct ScrollStitcher: Sendable {
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: rowBytes,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: colorSpace,
             bitmapInfo: rgbaBitmapInfo,
             provider: provider,
             decode: nil,
@@ -529,6 +634,7 @@ public struct ScrollStitcher: Sendable {
 /// Not thread-safe: callers must serialize appends.
 public final class ScrollStitchSession: @unchecked Sendable {
     private let stitcher: ScrollStitcher
+    private let colorSpace: CGColorSpace
     private var previous: ScrollStitcher.RGBAImage
     private var pixels: [UInt8]
     private var height: Int
@@ -547,7 +653,8 @@ public final class ScrollStitchSession: @unchecked Sendable {
 
     public init(first: CGImage, stitcher: ScrollStitcher = ScrollStitcher()) throws {
         try stitcher.validateConfiguration()
-        let image = try ScrollStitcher.rgbaImage(from: first, frameIndex: 0)
+        colorSpace = ScrollStitcher.workingColorSpace(for: first)
+        let image = try ScrollStitcher.rgbaImage(from: first, frameIndex: 0, colorSpace: colorSpace)
         self.stitcher = stitcher
         previous = image
         pixels = image.pixels
@@ -565,7 +672,8 @@ public final class ScrollStitchSession: @unchecked Sendable {
         guard next.height == previous.height else {
             throw ScrollStitcherError.frameSizeChanged(frameIndex: frameCount)
         }
-        let frame = try ScrollStitcher.rgbaImage(from: next, frameIndex: frameCount)
+        // Every frame is drawn into the first frame's space so pixels stay comparable.
+        let frame = try ScrollStitcher.rgbaImage(from: next, frameIndex: frameCount, colorSpace: colorSpace)
         let (shift, overlap, fixedRows) = try stitcher.locate(
             previous, frame, frameIndex: frameCount, lastShift: lastShift
         )
@@ -604,7 +712,7 @@ public final class ScrollStitchSession: @unchecked Sendable {
     }
 
     public func makeImage() throws -> CGImage {
-        guard let image = ScrollStitcher.makeImage(pixels: pixels, width: previous.width, height: height) else {
+        guard let image = ScrollStitcher.makeImage(pixels: pixels, width: previous.width, height: height, colorSpace: colorSpace) else {
             throw ScrollStitcherError.outputCreationFailed
         }
         return image
