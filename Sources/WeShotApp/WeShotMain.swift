@@ -355,9 +355,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         if #available(macOS 15.2, *) {
                             let rectStarted = ProcessInfo.processInfo.systemUptime
                             do {
-                                _ = try await DesktopCaptureService.capture(rect: CGDisplayBounds(displayID))
+                                let image = try await DesktopCaptureService.capture(rect: CGDisplayBounds(displayID))
                                 print(String(format: "CAPTURE_TIMING path=rect sample=%d milliseconds=%.1f", sample,
-                                             (ProcessInfo.processInfo.systemUptime - rectStarted) * 1_000))
+                                             (ProcessInfo.processInfo.systemUptime - rectStarted) * 1_000) +
+                                      " size=\(image.width)x\(image.height)" +
+                                      " full_resolution=\(DesktopCaptureService.isFullResolution(image, for: screen))")
                             } catch {
                                 print("CAPTURE_TIMING path=rect sample=\(sample) failed=\(error.localizedDescription)")
                             }

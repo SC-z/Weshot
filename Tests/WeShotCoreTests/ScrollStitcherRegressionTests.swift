@@ -78,21 +78,36 @@ struct ScrollStitcherRegressionTests {
         #expect((try session.makeImage().dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
     }
 
-    @Test("Scrolling upward cannot append unrelated rows")
-    func upwardScrollIsRejected() {
+    @Test("Scrolling above the first frame prepends the revealed rows")
+    func upwardScrollPrepends() throws {
         let previous = makeImage(width: 60, height: 160) { x, y in
             patternPixel(x: x, y: y + 35)
         }
         let next = makePatternImage(width: 60, height: 160)
+        let expected = makePatternImage(width: 60, height: 195)
 
-        do {
-            _ = try ScrollStitcher().stitch([previous, next])
-            Issue.record("An upward scroll was appended as downward content.")
-        } catch {
-            guard case .overlapNotFound = error as? ScrollStitcherError else {
-                Issue.record("Expected rejected upward alignment, got \(error).")
-                return
-            }
+        let result = try ScrollStitcher().stitch([previous, next])
+
+        #expect((result.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
+    }
+
+    @Test("Scrolling back over captured rows adds nothing, and scrolling down again reconnects")
+    func scrollBackThenDownReconnects() throws {
+        let frames = [0, 40, 80, 50, 20, 70, 120].map { offset in
+            makeImage(width: 60, height: 160) { x, y in patternPixel(x: x, y: y + offset) }
+        }
+        let expected = makePatternImage(width: 60, height: 280)
+
+        let result = try ScrollStitcher().stitch(frames)
+
+        #expect((result.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
+    }
+
+    @Test("A changed frame size is reported instead of being stitched")
+    func frameSizeChangeIsReported() throws {
+        let session = try ScrollStitchSession(first: makePatternImage(width: 60, height: 160))
+        #expect(throws: ScrollStitcherError.frameSizeChanged(frameIndex: 1)) {
+            try session.append(makePatternImage(width: 60, height: 170))
         }
     }
 
@@ -311,6 +326,54 @@ struct ScrollStitcherRegressionTests {
             #expect(bestError > allowedError)
             #expect(allowedError == 1)
         }
+    }
+
+    @Test("A sliver that happens to match does not veto a full-height overlap")
+    func sliverMatchIsNotAmbiguity() throws {
+        let width = 64, height = 200, distance = 40
+        // Page rows 184..<200 repeat rows 40..<56, so a 16-row overlap matches exactly
+        // alongside the true 160-row one (seen on real text pages at 1600x1400).
+        func page(_ x: Int, _ y: Int) -> (red: UInt8, green: UInt8, blue: UInt8) {
+            patternPixel(x: x, y: (184 ..< 200).contains(y) ? y - 144 : y)
+        }
+        let previous = makeImage(width: width, height: height) { x, y in page(x, y) }
+        let next = makeImage(width: width, height: height) { x, y in page(x, y + distance) }
+        let expected = makeImage(width: width, height: height + distance) { x, y in page(x, y) }
+
+        let result = try ScrollStitcher().stitch([previous, next])
+
+        #expect(result.overlaps.map(\.pixels) == [height - distance])
+        #expect((result.image.dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
+    }
+
+    @Test("Variable-speed scrolling stitches exactly through the predicted-overlap search")
+    func variableSpeedMatchesGroundTruth() throws {
+        let width = 64, height = 200
+        // Speeding up, slowing down and stopping exercise window hits, window-edge
+        // fallbacks to the full search, and duplicate frames.
+        let steps = [8, 30, 70, 120, 150, 90, 20, 3, 0, 60]
+        var offsets = [0]
+        for step in steps { offsets.append(offsets.last! + step) }
+        // patternPixel repeats every 256 rows; this page is taller, so use a hash instead.
+        func page(_ x: Int, _ y: Int) -> (red: UInt8, green: UInt8, blue: UInt8) {
+            let hash = (x &* 73_856_093) ^ (y &* 19_349_663)
+            return (UInt8(truncatingIfNeeded: hash >> 3), UInt8(truncatingIfNeeded: hash >> 11), UInt8(truncatingIfNeeded: hash >> 19))
+        }
+        let frames = offsets.map { offset in
+            makeImage(width: width, height: height) { x, y in page(x, y + offset) }
+        }
+        let expected = makeImage(width: width, height: height + offsets.last!) { x, y in page(x, y) }
+
+        let session = try ScrollStitchSession(first: frames[0])
+        for frame in frames.dropFirst() {
+            do {
+                try session.append(frame)
+            } catch ScrollStitcherError.noNewContent {
+                continue // the paused frame
+            }
+        }
+
+        #expect((try session.makeImage().dataProvider!.data! as Data) == (expected.dataProvider!.data! as Data))
     }
 
     private func makePatternImage(width: Int, height: Int) -> CGImage {

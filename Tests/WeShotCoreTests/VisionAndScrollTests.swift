@@ -181,6 +181,17 @@ struct VisionAndScrollTests {
         }
     }
 
+    @Test("Auto-detected OCR wins only when it reads a script zh/en cannot")
+    func automaticLanguageFallbackChoice() {
+        // Japanese/Korean come back empty from the zh/en pass; Cyrillic comes back as Latin garbage.
+        #expect(OCRService.prefersAutomaticLanguage(configured: "", automatic: "こんにちは"))
+        #expect(OCRService.prefersAutomaticLanguage(configured: "TpnBeT, kak Aena", automatic: "Привет, как дела?"))
+        #expect(OCRService.prefersAutomaticLanguage(configured: "Ca colte", automatic: "Ça coûte"))
+        // Plain Latin from both passes keeps the configured result (it reads Han inside Latin lines).
+        #expect(!OCRService.prefersAutomaticLanguage(configured: "fox 狐狸 jumps", automatic: "fox JM3E jumps"))
+        #expect(!OCRService.prefersAutomaticLanguage(configured: "Hello", automatic: ""))
+    }
+
     @Test
     func testOCRRecognizesProgrammaticallyRenderedBilingualImage() async {
         let image = makeTextImage()

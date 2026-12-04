@@ -84,7 +84,7 @@ open build/WeShot.app
 
 ```text
 Sources/WeShotApp/    AppKit 界面、捕获、快捷键和系统服务
-Sources/WeShotCore/   几何、渲染、识别、隐私检测和长图拼接
+Sources/WeShotCore/   识别、隐私检测和长图拼接
 Tests/               核心与应用回归测试
 Resources/           应用配置、图标源文件和公开签名证书
 scripts/             构建、打包和测试

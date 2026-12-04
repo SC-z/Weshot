@@ -9,6 +9,7 @@ public enum ScrollStitcherError: Error, Equatable, LocalizedError, Sendable {
     case overlapNotFound(frameIndex: Int, bestError: Double, allowedError: Double)
     case ambiguousOverlap(frameIndex: Int, first: Int, second: Int)
     case noNewContent(frameIndex: Int)
+    case frameSizeChanged(frameIndex: Int)
     case pixelConversionFailed(frameIndex: Int)
     case outputTooLarge
     case outputCreationFailed
@@ -29,6 +30,8 @@ public enum ScrollStitcherError: Error, Equatable, LocalizedError, Sendable {
             return "第 \(index + 1) 帧存在歧义重叠（\(first) 或 \(second) 像素）。"
         case let .noNewContent(index):
             return "第 \(index + 1) 帧与上一帧相同，没有新增滚动内容。"
+        case let .frameSizeChanged(index):
+            return "第 \(index + 1) 帧尺寸发生变化（可能切换了显示器或缩放）。"
         case let .pixelConversionFailed(index):
             return "第 \(index + 1) 帧无法转换为 RGBA 像素。"
         case .outputTooLarge:
@@ -92,23 +95,6 @@ public struct ScrollStitcher: Sendable {
         self.configuration = configuration
     }
 
-    public func estimateVerticalOverlap(
-        previous: CGImage,
-        next: CGImage
-    ) throws -> ScrollOverlap {
-        try validateConfiguration()
-        guard previous.width == next.width else {
-            throw ScrollStitcherError.widthMismatch(
-                frameIndex: 1,
-                expected: previous.width,
-                actual: next.width
-            )
-        }
-        let first = try Self.rgbaImage(from: previous, frameIndex: 0)
-        let second = try Self.rgbaImage(from: next, frameIndex: 1)
-        return try estimateOverlap(first, second, frameIndex: 1, fixedRows: Self.fixedRows(first, second))
-    }
-
     public func stitch(_ frames: [CGImage]) throws -> ScrollStitchResult {
         guard let firstFrame = frames.first else {
             throw ScrollStitcherError.emptyFrames
@@ -125,27 +111,38 @@ public struct ScrollStitcher: Sendable {
         return ScrollStitchResult(image: try session.makeImage(), overlaps: overlaps)
     }
 
-    fileprivate func appendRows(
-        _ previous: RGBAImage, _ next: RGBAImage, frameIndex: Int,
-        pixels: inout [UInt8], totalHeight: inout Int
-    ) throws -> ScrollOverlap {
-        let fixedRows = Self.fixedRows(previous, next)
-        let overlap = try estimateOverlap(previous, next, frameIndex: frameIndex, fixedRows: fixedRows)
-        guard overlap.pixels < next.height else {
+    /// Finds how far `next` moved relative to `previous`: positive when the page
+    /// scrolled down, negative when it scrolled back up. Tries the last direction
+    /// first so a steady scroll costs one search.
+    fileprivate func locate(
+        _ previous: RGBAImage, _ next: RGBAImage, frameIndex: Int, lastShift: Int?
+    ) throws -> (shift: Int, overlap: ScrollOverlap, fixedRows: (top: Int, bottom: Int)) {
+        // Exact duplicates match every overlap in flat or periodic content, so
+        // classify them before any search can call them ambiguous.
+        if previous.pixels == next.pixels {
             throw ScrollStitcherError.noNewContent(frameIndex: frameIndex)
         }
-        let rowBytes = try Self.rowByteCount(width: previous.width)
-        let (newHeight, heightOverflow) = totalHeight.addingReportingOverflow(next.height - overlap.pixels)
-        guard !heightOverflow else { throw ScrollStitcherError.outputTooLarge }
-        let (_, byteOverflow) = newHeight.multipliedReportingOverflow(by: rowBytes)
-        guard !byteOverflow else { throw ScrollStitcherError.outputTooLarge }
-
-        // Replace the old fixed footer with newly revealed content and the final footer.
-        pixels.removeLast(fixedRows.bottom * rowBytes)
-        let appendOffset = (overlap.pixels - fixedRows.bottom) * rowBytes
-        pixels.append(contentsOf: next.pixels[appendOffset...])
-        totalHeight = newHeight
-        return overlap
+        let fixedRows = Self.fixedRows(previous, next)
+        let height = previous.height
+        func search(upward: Bool) throws -> (shift: Int, overlap: ScrollOverlap, fixedRows: (top: Int, bottom: Int)) {
+            let predicted = lastShift.flatMap { $0 != 0 && ($0 < 0) == upward ? height - abs($0) : nil }
+            let overlap = upward
+                ? try estimateOverlap(next, previous, frameIndex: frameIndex, fixedRows: fixedRows, predicted: predicted)
+                : try estimateOverlap(previous, next, frameIndex: frameIndex, fixedRows: fixedRows, predicted: predicted)
+            guard overlap.pixels < height else {
+                throw ScrollStitcherError.noNewContent(frameIndex: frameIndex)
+            }
+            let distance = height - overlap.pixels
+            return (upward ? -distance : distance, overlap, fixedRows)
+        }
+        let upwardFirst = (lastShift ?? 0) < 0
+        do {
+            return try search(upward: upwardFirst)
+        } catch {
+            if case ScrollStitcherError.noNewContent = error { throw error }
+            if let reversed = try? search(upward: !upwardFirst) { return reversed }
+            throw error
+        }
     }
 
     fileprivate func validateConfiguration() throws {
@@ -173,7 +170,8 @@ public struct ScrollStitcher: Sendable {
         _ previous: RGBAImage,
         _ next: RGBAImage,
         frameIndex: Int,
-        fixedRows: (top: Int, bottom: Int)
+        fixedRows: (top: Int, bottom: Int),
+        predicted: Int? = nil
     ) throws -> ScrollOverlap {
         let maximum = min(
             min(previous.height, next.height),
@@ -188,16 +186,41 @@ public struct ScrollStitcher: Sendable {
             )
         }
 
-        // Exact duplicate frames have every possible overlap in flat or periodic
-        // content. Classify them before ambiguity detection so the result is
-        // deterministic and callers never mistake a duplicate for new content.
-        if previous.height == next.height, previous.pixels == next.pixels {
-            throw ScrollStitcherError.noNewContent(frameIndex: frameIndex)
+        // Frames arrive many times per second, so the scroll distance barely changes
+        // between them: search near the last overlap first. A result on the window's
+        // edge may have a better neighbour outside it, so only an interior hit counts.
+        // Repeated content (list rows, grids) can also match inside the window when
+        // the real position lies outside it, so only a near-exact hit skips the full
+        // search, which sees every rival and reports genuine ambiguity.
+        if let predicted {
+            let radius = max(48, previous.height / 10)
+            let lower = max(minimum, predicted - radius)
+            let upper = min(maximum, predicted + radius)
+            if lower <= upper,
+               let found = try? bestOverlap(
+                   in: lower ... upper, previous, next, frameIndex: frameIndex, fixedRows: fixedRows
+               ),
+               found.pixels != lower || lower == minimum,
+               found.pixels != upper || upper == maximum,
+               found.meanAbsoluteError <= configuration.maximumMeanAbsoluteError / 4 {
+                return found
+            }
         }
+        return try bestOverlap(
+            in: minimum ... maximum, previous, next, frameIndex: frameIndex, fixedRows: fixedRows
+        )
+    }
 
+    private func bestOverlap(
+        in range: ClosedRange<Int>,
+        _ previous: RGBAImage,
+        _ next: RGBAImage,
+        frameIndex: Int,
+        fixedRows: (top: Int, bottom: Int)
+    ) throws -> ScrollOverlap {
         var sampledCandidates: [ScrollOverlap] = []
-        sampledCandidates.reserveCapacity(maximum - minimum + 1)
-        for overlap in minimum ... maximum {
+        sampledCandidates.reserveCapacity(range.count)
+        for overlap in range {
             sampledCandidates.append(
                 ScrollOverlap(
                     pixels: overlap,
@@ -231,19 +254,18 @@ public struct ScrollStitcher: Sendable {
         // zero-error/full-height overlap. Keeping the shortlist fixed avoids the
         // O(width * height²) worst case of verifying every possible overlap; this
         // stage is O(maximumVerifiedCandidates * width * height).
-        var verifiedCandidates = sampledCandidates
-            .prefix(Self.maximumVerifiedCandidates)
-            .map { candidate in
-                ScrollOverlap(
-                    pixels: candidate.pixels,
-                    meanAbsoluteError: fullMeanAbsoluteError(
-                        previous,
-                        next,
-                        overlap: candidate.pixels,
-                        fixedRows: fixedRows
-                    )
-                )
-            }
+        var verifiedCandidates: [ScrollOverlap] = []
+        var bestError = Double.infinity
+        for candidate in sampledCandidates.prefix(Self.maximumVerifiedCandidates) {
+            // A candidate provably worse than best + 1 can be neither the best nor a
+            // rival to it, so stop scoring it as soon as that is certain.
+            let error = fullMeanAbsoluteError(
+                previous, next, overlap: candidate.pixels, fixedRows: fixedRows,
+                abandonAbove: bestError + 1
+            )
+            bestError = min(bestError, error)
+            verifiedCandidates.append(ScrollOverlap(pixels: candidate.pixels, meanAbsoluteError: error))
+        }
         verifiedCandidates.sort { lhs, rhs in
             if abs(lhs.meanAbsoluteError - rhs.meanAbsoluteError) > 1e-12 {
                 return lhs.meanAbsoluteError < rhs.meanAbsoluteError
@@ -260,8 +282,9 @@ public struct ScrollStitcher: Sendable {
             )
         }
         if let equallyGood = verifiedCandidates.dropFirst().first(where: {
-            // One 8-bit channel level is insufficient evidence to choose an alignment.
-            $0.meanAbsoluteError - best.meanAbsoluteError <= 1
+            // One 8-bit channel level is insufficient evidence to choose an alignment,
+            // but a sliver (e.g. 18 rows against a 1200-row match) is no rival at all.
+            $0.meanAbsoluteError - best.meanAbsoluteError <= 1 && $0.pixels * 2 >= best.pixels
         }) {
             throw ScrollStitcherError.ambiguousOverlap(
                 frameIndex: frameIndex,
@@ -294,7 +317,8 @@ public struct ScrollStitcher: Sendable {
         _ previous: RGBAImage,
         _ next: RGBAImage,
         overlap: Int,
-        fixedRows: (top: Int, bottom: Int)
+        fixedRows: (top: Int, bottom: Int),
+        abandonAbove: Double
     ) -> Double {
         meanAbsoluteError(
             previous,
@@ -302,7 +326,8 @@ public struct ScrollStitcher: Sendable {
             overlap: overlap,
             sampledRows: overlap,
             sampledColumns: previous.width,
-            fixedRows: fixedRows
+            fixedRows: fixedRows,
+            abandonAbove: abandonAbove
         )
     }
 
@@ -312,7 +337,8 @@ public struct ScrollStitcher: Sendable {
         overlap: Int,
         sampledRows: Int,
         sampledColumns: Int,
-        fixedRows: (top: Int, bottom: Int)
+        fixedRows: (top: Int, bottom: Int),
+        abandonAbove: Double = .infinity
     ) -> Double {
         let comparableRows = overlap - fixedRows.top - fixedRows.bottom
         guard comparableRows > 0 else { return .infinity }
@@ -325,6 +351,10 @@ public struct ScrollStitcher: Sendable {
         let columns = (0 ..< sampledColumns).map {
             Self.samplePosition(sample: $0, count: sampledColumns, extent: previous.width)
         }
+        // The result is at least totalDifference / all channels, so once that partial
+        // lower bound passes `abandonAbove` the final error is certain to exceed it.
+        let abandonDifference = abandonAbove * Double(rowCount * sampledColumns * 3)
+        var abandoned = false
         // Hot loop: unchecked buffers and precomputed edge maps; indices stay in bounds by construction.
         previous.pixels.withUnsafeBufferPointer { previousPixels in
         next.pixels.withUnsafeBufferPointer { nextPixels in
@@ -356,8 +386,13 @@ public struct ScrollStitcher: Sendable {
                         edgeChannelCount += 3
                     }
                 }
+                if Double(totalDifference) > abandonDifference {
+                    abandoned = true
+                    break
+                }
             }
         }}}}
+        if abandoned { return .infinity }
 
         let mean = channelCount == 0 ? .infinity : Double(totalDifference) / Double(channelCount)
         let edgeMean = edgeChannelCount == 0 ? mean : Double(edgeDifference) / Double(edgeChannelCount)
@@ -369,9 +404,18 @@ public struct ScrollStitcher: Sendable {
         let rowBytes = previous.width * 4
         // shortcut: detect unchanged edges within a quarter viewport, revisit for larger sticky panels.
         let limit = previous.height / 4
+        // A sticky bar may change slightly as content passes under it (a shadow
+        // fading in), while a scrolled text row changes sharply somewhere.
         func matches(_ row: Int) -> Bool {
-            let range = row * rowBytes ..< (row + 1) * rowBytes
-            return previous.pixels[range] == next.pixels[range]
+            var offset = row * rowBytes
+            let end = offset + rowBytes
+            while offset < end {
+                for channel in 0 ..< 3 where abs(Int(previous.pixels[offset + channel]) - Int(next.pixels[offset + channel])) > 40 {
+                    return false
+                }
+                offset += 4
+            }
+            return true
         }
         var top = 0
         while top < limit, matches(top) { top += 1 }
@@ -488,7 +532,18 @@ public final class ScrollStitchSession: @unchecked Sendable {
     private var previous: ScrollStitcher.RGBAImage
     private var pixels: [UInt8]
     private var height: Int
+    /// Stitched row where `previous` starts. Frames may scroll back over rows
+    /// already captured; they then only move this position.
+    private var viewportTop = 0
+    /// Rows at the stitched image's top and bottom that hold a sticky bar rather
+    /// than page content, replaced when the image grows past them.
+    private var headerRows = 0
+    private var footerRows = 0
+    private var lastShift: Int?
     public private(set) var frameCount = 1
+
+    /// Bytes held by the stitched image so far, for callers that cap memory.
+    public var byteCount: Int { pixels.count }
 
     public init(first: CGImage, stitcher: ScrollStitcher = ScrollStitcher()) throws {
         try stitcher.validateConfiguration()
@@ -499,18 +554,51 @@ public final class ScrollStitchSession: @unchecked Sendable {
         height = image.height
     }
 
-    /// Appends the rows `next` reveals. On error nothing changes, so the caller
-    /// can drop the frame and retry against the last accepted one.
+    /// Adds the rows `next` reveals above or below what is captured. On error
+    /// nothing changes, so the caller can drop the frame and retry against the
+    /// last accepted one; scrolling back to it reconnects.
     @discardableResult
     public func append(_ next: CGImage) throws -> ScrollOverlap {
         guard next.width == previous.width else {
             throw ScrollStitcherError.widthMismatch(frameIndex: frameCount, expected: previous.width, actual: next.width)
         }
-        let converted = try ScrollStitcher.rgbaImage(from: next, frameIndex: frameCount)
-        let overlap = try stitcher.appendRows(
-            previous, converted, frameIndex: frameCount, pixels: &pixels, totalHeight: &height
+        guard next.height == previous.height else {
+            throw ScrollStitcherError.frameSizeChanged(frameIndex: frameCount)
+        }
+        let frame = try ScrollStitcher.rgbaImage(from: next, frameIndex: frameCount)
+        let (shift, overlap, fixedRows) = try stitcher.locate(
+            previous, frame, frameIndex: frameCount, lastShift: lastShift
         )
-        previous = converted
+        let frameHeight = frame.height
+        let rowBytes = frame.width * 4
+        let top = viewportTop + shift
+        if viewportTop == 0 { headerRows = fixedRows.top }
+        if viewportTop + frameHeight == height { footerRows = fixedRows.bottom }
+
+        let (grownHeight, overflow) = height.addingReportingOverflow(max(0, top + frameHeight - height, -top))
+        guard !overflow, !grownHeight.multipliedReportingOverflow(by: rowBytes).overflow else {
+            throw ScrollStitcherError.outputTooLarge
+        }
+        if top + frameHeight > height {
+            // Replace the old footer with the newly revealed rows and the frame's own footer.
+            let cut = max(height - footerRows, top)
+            pixels.removeLast((height - cut) * rowBytes)
+            pixels.append(contentsOf: frame.pixels[((cut - top) * rowBytes)...])
+            height = top + frameHeight
+            footerRows = fixedRows.bottom
+            viewportTop = top
+        } else if top < 0 {
+            // Scrolled above the first frame: the same in reverse, before the header.
+            let cut = min(headerRows, top + frameHeight)
+            pixels.replaceSubrange(0 ..< cut * rowBytes, with: frame.pixels[0 ..< (cut - top) * rowBytes])
+            height -= top
+            headerRows = fixedRows.top
+            viewportTop = 0
+        } else {
+            viewportTop = top
+        }
+        lastShift = shift
+        previous = frame
         frameCount += 1
         return overlap
     }

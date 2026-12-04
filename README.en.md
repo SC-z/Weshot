@@ -84,7 +84,7 @@ See the [test report](docs/TEST_REPORT.md) for recorded results and limitations.
 
 ```text
 Sources/WeShotApp/    AppKit UI, capture, shortcuts, and system services
-Sources/WeShotCore/   Geometry, rendering, recognition, redaction, and stitching
+Sources/WeShotCore/   Recognition, redaction, and stitching
 Tests/               Core and application regression tests
 Resources/           App configuration, icon source, and public signing certificate
 scripts/             Build, packaging, and test scripts

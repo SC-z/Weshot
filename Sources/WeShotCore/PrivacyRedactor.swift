@@ -13,7 +13,7 @@ public enum RedactionRegionKind: String, Equatable, Sendable, CaseIterable {
 /// A region recommended for pixelation or blur.
 ///
 /// `rect` is expressed in source-image pixels with a top-left origin, so the
-/// type can be consumed directly by an image renderer without Annotation models.
+/// type can be drawn directly onto the captured image.
 public struct RedactionRegion: Equatable, Sendable {
     public let kind: RedactionRegionKind
     public let rect: CGRect

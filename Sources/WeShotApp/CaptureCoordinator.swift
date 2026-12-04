@@ -43,16 +43,14 @@ enum DesktopCaptureService {
                 guard let displayID = displayID(for: screen) else {
                     throw ScreenCaptureFailure.captureFailed("无法读取显示器标识")
                 }
-                let image: CGImage
-                do {
-                    image = try await captureDisplay(displayID: displayID, screen: screen)
-                } catch {
-                    if #available(macOS 15.2, *) {
-                        image = try await capture(rect: CGDisplayBounds(displayID))
-                    } else {
-                        throw error
-                    }
+                // Rect capture measured ~12ms vs ~30ms for the display filter path.
+                // Use it only at full backing resolution so the freeze frame never loses detail.
+                if #available(macOS 15.2, *),
+                   let image = try? await capture(rect: CGDisplayBounds(displayID)),
+                   isFullResolution(image, for: screen) {
+                    return ScreenSnapshot(screen: screen, displayID: displayID, image: image)
                 }
+                let image = try await captureDisplay(displayID: displayID, screen: screen)
                 return ScreenSnapshot(screen: screen, displayID: displayID, image: image)
             }
         }
@@ -72,7 +70,12 @@ enum DesktopCaptureService {
         return snapshots
     }
 
-    /// Last-resort desktop capture; scrolling frames always remain display-bound.
+    static func isFullResolution(_ image: CGImage, for screen: NSScreen) -> Bool {
+        image.width == Int(screen.frame.width * screen.backingScaleFactor)
+            && image.height == Int(screen.frame.height * screen.backingScaleFactor)
+    }
+
+    /// Fast full-desktop capture; scrolling frames always remain display-bound.
     @available(macOS 15.2, *)
     static func capture(rect: CGRect) async throws -> CGImage {
         try await withCheckedThrowingContinuation { continuation in
@@ -246,6 +249,11 @@ final class CaptureCoordinator: NSObject {
     private var scrollPreviewTask: Task<Void, Never>?
     private var scrollPreviewImage: CGImage?
     private var scrollStitchSession: ScrollStitchSession?
+    private var scrollIdleUntil: TimeInterval = 0
+    private var scrollPreviewRenderedAt: TimeInterval = 0
+    /// Caps the stitched image (RGBA bytes), not the number of frames: fast capture
+    /// takes many frames that each add only a few new rows.
+    static let maximumScrollOutputBytes = 256 * 1_024 * 1_024
 
     func startCapture() {
         guard overlays.isEmpty, !captureInProgress else { return }
@@ -477,7 +485,10 @@ final class CaptureCoordinator: NSObject {
             NSApp.deactivate()
         }
 
-        let timer = Timer(timeInterval: 0.32, repeats: true) { [weak self] _ in
+        // Capture as often as capture + stitching allows: a fixed 0.32s cadence lost
+        // alignment whenever the page moved more than one viewport between frames.
+        // Ticks that find work in flight are skipped, so this is an upper bound.
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.captureScrollFrameTick() }
         }
         scrollTimer = timer
@@ -492,6 +503,7 @@ final class CaptureCoordinator: NSObject {
     private func captureScrollFrameTick(settling: Bool = false) {
         guard !scrollCaptureInFlight,
               settling || scrollFinishTask == nil,
+              settling || ProcessInfo.processInfo.systemUptime >= scrollIdleUntil,
               scrollPreviewTask == nil,
               let sessionID = scrollSessionID,
               let overlay = scrollingOverlay,
@@ -518,7 +530,6 @@ final class CaptureCoordinator: NSObject {
                       self.scrollingOverlay === overlay
                 else { return }
                 if overlay.scrollCaptureDidFinish(image, error: nil) {
-                    self.scrollControl?.updateStatus("正在拼接第 \(overlay.scrollFrameCount) 帧…")
                     self.refreshScrollPreview(sessionID: sessionID, overlay: overlay)
                 }
             } catch {
@@ -527,6 +538,8 @@ final class CaptureCoordinator: NSObject {
                       self.scrollingOverlay === overlay
                 else { return }
                 overlay.scrollCaptureDidFinish(nil, error: error)
+                // Don't hammer a failing capture (e.g. permission revoked) 30 times a second.
+                self.scrollIdleUntil = ProcessInfo.processInfo.systemUptime + 0.3
                 self.scrollControl?.updateStatus("采集失败")
             }
         }
@@ -552,7 +565,21 @@ final class CaptureCoordinator: NSObject {
                 guard self.isActiveScroll(overlay, sessionID: sessionID) else { return }
             }
 
-            guard let result = self.scrollPreviewImage ?? overlay.scrollFramesForCompletion.first else {
+            // The preview is throttled and may be stale; render the final image from the session.
+            let result: CGImage
+            if let session = self.scrollStitchSession {
+                do {
+                    result = try await CoreServiceBridge.renderScroll(session)
+                } catch {
+                    guard self.isActiveScroll(overlay, sessionID: sessionID) else { return }
+                    self.cancelScrollingCapture()
+                    self.showError("长截图生成失败：\(error.localizedDescription)")
+                    return
+                }
+                guard self.isActiveScroll(overlay, sessionID: sessionID) else { return }
+            } else if let first = overlay.scrollFramesForCompletion.first {
+                result = first
+            } else {
                 self.cancelScrollingCapture()
                 return
             }
@@ -591,17 +618,30 @@ final class CaptureCoordinator: NSObject {
         }
         guard let first = overlay.scrollFramesForCompletion.first else { return }
         let session = scrollStitchSession
+        let render = ProcessInfo.processInfo.systemUptime - scrollPreviewRenderedAt >= 0.25
         let task = Task { @MainActor [weak self, weak overlay] in
             defer {
                 if self?.scrollSessionID == sessionID { self?.scrollPreviewTask = nil }
             }
             do {
-                let result = try await CoreServiceBridge.appendScrollFrame(newest, to: session, first: first)
+                let result = try await CoreServiceBridge.appendScrollFrame(
+                    newest, to: session, first: first, render: render
+                )
                 guard let self, let overlay, self.isActiveScroll(overlay, sessionID: sessionID) else { return }
                 self.scrollStitchSession = result.session
-                self.scrollPreviewImage = result.image
-                self.scrollControl?.updatePreview(result.image)
-                self.scrollControl?.updateStatus("已拼接 \(overlay.scrollFrameCount) 帧")
+                self.scrollIdleUntil = 0
+                if let image = result.image {
+                    self.scrollPreviewImage = image
+                    self.scrollPreviewRenderedAt = ProcessInfo.processInfo.systemUptime
+                    self.scrollControl?.updatePreview(image)
+                }
+                if result.session.byteCount >= Self.maximumScrollOutputBytes {
+                    overlay.markScrollLimitReached()
+                    self.scrollControl?.updateStatus("已达长图上限，请点击结束")
+                    return
+                }
+                // Fixed text, not a frame counter: it only clears a stale "waiting"/"interrupted" status.
+                self.scrollControl?.updateStatus("继续滚动，完成后点击结束")
             } catch {
                 guard let self, let overlay,
                       !Task.isCancelled,
@@ -610,8 +650,20 @@ final class CaptureCoordinator: NSObject {
                 else { return }
                 overlay.discardLastScrollFrame()
                 if case ScrollStitcherError.noNewContent = error {
+                    // Page is still: back off instead of capturing 30 times a second.
+                    self.scrollIdleUntil = ProcessInfo.processInfo.systemUptime + 0.1
                     self.scrollControl?.updateStatus("等待页面滚动…")
                     return
+                }
+                switch error as? ScrollStitcherError {
+                case .frameSizeChanged?, .widthMismatch?:
+                    // Later frames can never align with a different size, so stop here.
+                    overlay.markScrollLimitReached()
+                    overlay.showTransientMessage("选区尺寸变化（可能切换了显示器或缩放），已停止采集")
+                    self.scrollControl?.updateStatus("选区尺寸已变化，请点击结束")
+                    return
+                default:
+                    break
                 }
                 overlay.showTransientMessage("无法对齐，已保留当前预览；请回到中断位置再继续")
                 self.scrollControl?.updateStatus("截图已中断，请回到中断位置再继续")
@@ -652,6 +704,8 @@ final class CaptureCoordinator: NSObject {
         scrollPreviewTask = nil
         scrollPreviewImage = nil
         scrollStitchSession = nil
+        scrollIdleUntil = 0
+        scrollPreviewRenderedAt = 0
     }
 
     private func stopScrollCaptureUI() {
@@ -665,6 +719,8 @@ final class CaptureCoordinator: NSObject {
         scrollPreviewTask = nil
         scrollPreviewImage = nil
         scrollStitchSession = nil
+        scrollIdleUntil = 0
+        scrollPreviewRenderedAt = 0
         scrollFinishTask?.cancel()
         scrollFinishTask = nil
     }

@@ -203,6 +203,33 @@ struct AppEditorIntegrationTests {
         #expect(english.target == Locale.Language(identifier: "zh-Hans"))
     }
 
+    @Test("Weak or mixed detection falls back to the text's script")
+    func languagePairEdgeCases() {
+        func pair(_ text: String) -> (source: String?, target: String) {
+            let result = SystemTranslationController.languagePair(for: text)
+            return (result.source?.languageCode?.identifier, result.target.minimalIdentifier)
+        }
+        // Short Latin words were mislabelled (OK -> Polish, WeShot -> Finnish).
+        #expect(pair("OK") == ("en", "zh"))
+        #expect(pair("WeShot") == ("en", "zh"))
+        #expect(pair("保存文件") == ("zh", "en"))
+        #expect(pair("123 456").source == nil)
+        // One Chinese word inside English no longer flips the text to Chinese.
+        #expect(pair("Click the 保存 button to save your document now") == ("en", "zh"))
+        #expect(pair("Settings 设置").target == "zh")
+        #expect(pair("我们用 Swift 写 App").target == "en")
+        #expect(pair("こんにちは 東京").target == "zh")
+        #expect(pair("Привет, как дела? Это длинное предложение.") == ("ru", "zh"))
+    }
+
+    @Test("Same-language check ignores region but not Chinese script")
+    func sameLanguageCheck() {
+        let language = Locale.Language.init(identifier:)
+        #expect(SystemTranslationController.isSameLanguage(language("en"), language("en-GB")))
+        #expect(!SystemTranslationController.isSameLanguage(language("zh-Hant"), language("zh-Hans")))
+        #expect(!SystemTranslationController.isSameLanguage(language("en"), language("zh-Hans")))
+    }
+
     @Test("Translation targets are saved separately and used by their source routes")
     func customTranslationTargets() throws {
         let suite = "WeShotTranslationTest.\(UUID().uuidString)"
@@ -305,7 +332,7 @@ struct AppEditorIntegrationTests {
         controller.close()
     }
 
-    @Test("Scroll capture enforces a bounded frame budget")
+    @Test("Scroll capture keeps only the first and newest frames until the output cap")
     func scrollCaptureFrameBudget() throws {
         let screen = try #require(NSScreen.main)
         let snapshot = ScreenSnapshot(
@@ -331,8 +358,13 @@ struct AppEditorIntegrationTests {
             ))
             view.scrollCaptureDidFinish(frame, error: nil)
         }
-        #expect(view.scrollFrameCount == 40)
+        // Fast capture means many frames; memory stays at two, not one per frame.
+        #expect(view.scrollFrameCount == 2)
+        #expect(view.canCaptureAnotherScrollFrame)
+        view.markScrollLimitReached()
         #expect(!view.canCaptureAnotherScrollFrame)
+        let extra = try #require(makeSolidImage(width: 24, height: 24, color: (1, 2, 3)))
+        #expect(!view.scrollCaptureDidFinish(extra, error: nil))
         view.endScrollMode(with: nil)
         controller.close()
     }

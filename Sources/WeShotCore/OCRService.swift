@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import NaturalLanguage
 import Vision
 
 /// The quality/speed trade-off used by local Vision text recognition.
@@ -101,23 +102,49 @@ public final class OCRService: @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { continuation in
             workQueue.async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = configuration.accuracy.visionRecognitionLevel
-                request.recognitionLanguages = configuration.recognitionLanguages
-                request.usesLanguageCorrection = configuration.usesLanguageCorrection
-                request.minimumTextHeight = configuration.minimumTextHeight
-
-                do {
-                    let handler = VNImageRequestHandler(cgImage: image, options: [:])
-                    try handler.perform([request])
-
-                    let observations = (request.results ?? []).compactMap { observation in
+                func makeRequest(automaticallyDetectsLanguage: Bool) -> VNRecognizeTextRequest {
+                    let request = VNRecognizeTextRequest()
+                    request.recognitionLevel = configuration.accuracy.visionRecognitionLevel
+                    request.recognitionLanguages = configuration.recognitionLanguages
+                    request.usesLanguageCorrection = configuration.usesLanguageCorrection
+                    request.minimumTextHeight = configuration.minimumTextHeight
+                    request.automaticallyDetectsLanguage = automaticallyDetectsLanguage
+                    return request
+                }
+                func read(_ request: VNRecognizeTextRequest) -> [OCRTextObservation] {
+                    (request.results ?? []).compactMap { observation in
                         observation.topCandidates(1).first.map { candidate in
                             OCRTextObservation(
                                 text: candidate.string,
                                 confidence: candidate.confidence,
                                 boundingBox: observation.boundingBox
                             )
+                        }
+                    }
+                }
+
+                do {
+                    let handler = VNImageRequestHandler(cgImage: image, options: [:])
+                    let configured = makeRequest(automaticallyDetectsLanguage: false)
+                    try handler.perform([configured])
+                    var observations = read(configured)
+
+                    // The configured languages read Han inside Latin lines well, but return
+                    // nothing for kana/Hangul and Latin garbage for Cyrillic (read as "id").
+                    // Han or English text is settled; otherwise re-read with language
+                    // detection and keep it only if it found a script this pass cannot produce.
+                    let configuredText = observations.map(\.text).joined(separator: "\n")
+                    let settled = configuredText.unicodeScalars.contains(where: \.properties.isIdeographic)
+                        || NLLanguageRecognizer.dominantLanguage(for: configuredText) == .english
+                    if !settled {
+                        let automatic = makeRequest(automaticallyDetectsLanguage: true)
+                        try handler.perform([automatic])
+                        let detected = read(automatic)
+                        if Self.prefersAutomaticLanguage(
+                            configured: configuredText,
+                            automatic: detected.map(\.text).joined()
+                        ) {
+                            observations = detected
                         }
                     }
 
@@ -136,6 +163,16 @@ public final class OCRService: @unchecked Sendable {
                     )
                 }
             }
+        }
+    }
+
+    /// Uses the auto-detected text when the configured languages read nothing, or
+    /// when it contains letters they cannot produce (accents, Cyrillic, kana, Hangul…).
+    static func prefersAutomaticLanguage(configured: String, automatic: String) -> Bool {
+        guard !automatic.isEmpty else { return false }
+        if configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return automatic.unicodeScalars.contains {
+            $0.properties.isAlphabetic && !$0.isASCII && !$0.properties.isIdeographic
         }
     }
 }

@@ -44,6 +44,7 @@ final class OverlayWindowController: NSWindowController {
     var scrollFrameCount: Int { overlayView.scrollFrameCount }
     var canCaptureAnotherScrollFrame: Bool { overlayView.canCaptureAnotherScrollFrame }
     func discardLastScrollFrame() { overlayView.discardLastScrollFrame() }
+    func markScrollLimitReached() { overlayView.markScrollLimitReached() }
     @discardableResult
     func scrollCaptureDidFinish(_ image: CGImage?, error: Error?) -> Bool {
         overlayView.scrollCaptureDidFinish(image, error: error)
@@ -92,15 +93,13 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     private var textOrigin: CGPoint = .zero
     private var messageExpiry: Date?
     private var messageTimer: Timer?
+    /// The first frame (to start stitching) and the newest one; the stitch session holds the rest.
     private var scrollFrames: [CGImage] = []
     private var stitchedImage: CGImage?
     private var isCapturingScrollFrame = false
-    private var scrollCapturedBytes = 0
     private var scrollFrameLimitReached = false
     private let translationOptionsButton = NSButton()
 
-    private static let maximumScrollFrames = 40
-    private static let maximumScrollBytes = 256 * 1_024 * 1_024
     private static let emojiChoices = Array(
         "😀 😃 😄 😁 😆 😅 😂 🙂 🙃 😉 😊 😇 🥰 😍 🤩 😘 😗 ☺️ 😚 😋 😛 😜 🤪 🤨 🧐 🤓 😎 🥳 😏 😒 😞 😔 😟 😕 🙁 ☹️ 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🫣 🤭 🫢 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😧 😮 😲 🥱 😴 🤤 😪 😵 🤐 🤢 🤮 🤧 😷 🤒 🤕".split(separator: " ").map(String.init).prefix(90)
     )
@@ -1106,7 +1105,6 @@ final class OverlayView: NSView, NSTextFieldDelegate {
         else { return false }
         state.scrolling = true
         scrollFrames.removeAll(keepingCapacity: true)
-        scrollCapturedBytes = 0
         scrollFrameLimitReached = false
         state.tool = .selection
         showTransientMessage("滚动页面开始采集")
@@ -1124,19 +1122,9 @@ final class OverlayView: NSView, NSTextFieldDelegate {
     func scrollCaptureDidFinish(_ image: CGImage?, error: Error?) -> Bool {
         isCapturingScrollFrame = false
         if let image {
-            let imageBytes = Self.byteCount(of: image)
-            let (nextBytes, overflow) = scrollCapturedBytes.addingReportingOverflow(imageBytes)
-            guard !overflow,
-                  scrollFrames.count < Self.maximumScrollFrames,
-                  nextBytes <= Self.maximumScrollBytes
-            else {
-                scrollFrameLimitReached = true
-                showTransientMessage("已达长图采集上限，请完成拼接")
-                return false
-            }
+            guard !scrollFrameLimitReached else { return false }
+            if scrollFrames.count > 1 { scrollFrames.removeSubrange(1...) }
             scrollFrames.append(image)
-            scrollCapturedBytes = nextBytes
-            showTransientMessage("已采集 \(scrollFrames.count) 帧")
             return true
         } else if let error {
             showTransientMessage("采集失败：\(error.localizedDescription)")
@@ -1146,19 +1134,15 @@ final class OverlayView: NSView, NSTextFieldDelegate {
 
     func discardLastScrollFrame() {
         guard scrollFrames.count > 1 else { return }
-        let removed = scrollFrames.removeLast()
-        scrollCapturedBytes = max(0, scrollCapturedBytes - Self.byteCount(of: removed))
-        scrollFrameLimitReached = false
+        scrollFrames.removeLast()
     }
+
+    /// The stitched image reached its memory cap; no further frames are taken.
+    func markScrollLimitReached() { scrollFrameLimitReached = true }
 
     var scrollFramesForCompletion: [CGImage] { scrollFrames }
     var scrollFrameCount: Int { scrollFrames.count }
-    var canCaptureAnotherScrollFrame: Bool {
-        state.scrolling &&
-            !scrollFrameLimitReached &&
-            scrollFrames.count < Self.maximumScrollFrames &&
-            scrollCapturedBytes < Self.maximumScrollBytes
-    }
+    var canCaptureAnotherScrollFrame: Bool { state.scrolling && !scrollFrameLimitReached }
 
     func endScrollMode(with image: CGImage?) {
         state.scrolling = false
@@ -1170,14 +1154,8 @@ final class OverlayView: NSView, NSTextFieldDelegate {
             state.selection = Self.previewRect(for: image, inside: bounds)
         }
         scrollFrames.removeAll()
-        scrollCapturedBytes = 0
         scrollFrameLimitReached = false
         needsDisplay = true
-    }
-
-    private static func byteCount(of image: CGImage) -> Int {
-        let (count, overflow) = image.bytesPerRow.multipliedReportingOverflow(by: image.height)
-        return overflow ? Int.max : count
     }
 
     private static func previewRect(for image: CGImage, inside bounds: CGRect) -> CGRect {

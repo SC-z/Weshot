@@ -70,7 +70,7 @@ final class SystemTranslationController: TranslationController {
             otherTarget: TranslationSource.other.target(),
             chineseTarget: TranslationSource.chinese.target()
         )
-        if pair.source?.minimalIdentifier == pair.target.minimalIdentifier {
+        if let sourceLanguage = pair.source, Self.isSameLanguage(sourceLanguage, pair.target) {
             return TranslationResult(
                 sourceText: source, translatedText: nil, statusMessage: "原文已是目标语言"
             )
@@ -169,14 +169,49 @@ final class SystemTranslationController: TranslationController {
         otherTarget: Locale.Language = TranslationSource.other.defaultTarget,
         chineseTarget: Locale.Language = TranslationSource.chinese.defaultTarget
     ) -> (source: Locale.Language?, target: Locale.Language) {
-        let code = NLLanguageRecognizer.dominantLanguage(for: text)?.rawValue
-        let containsHan = text.range(of: #"\p{Han}"#, options: .regularExpression) != nil
-        // Japanese and Korean can contain Han characters without being Chinese.
-        let isChinese = code?.hasPrefix("zh") == true || (containsHan && code != "ja" && code != "ko")
-        let sourceIdentifier = isChinese ? (code?.lowercased().hasPrefix("zh") == true ? code : "zh-Hans") : code
-        let source = sourceIdentifier.map { Locale.Language(identifier: $0) }
-        let target = isChinese ? chineseTarget : otherTarget
-        return (source, target)
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        let best = recognizer.languageHypotheses(withMaximum: 1)
+            .first { $0.key != .undetermined }
+        let guess = best?.key.rawValue
+        let code: String?
+        if let best, best.value >= 0.6 {
+            code = guess
+        } else if isMostlyHan(text) {
+            code = guess?.hasPrefix("zh") == true ? guess : "zh-Hans"
+        } else if text.range(of: #"\p{L}"#, options: .regularExpression) == nil {
+            code = nil
+        } else if text.range(of: #"[^\P{L}\p{Latin}]"#, options: .regularExpression) == nil {
+            // Short Latin text gets wild guesses ("OK" -> Polish 0.18) and the system
+            // cannot detect it either; in screenshots it is almost always English UI.
+            code = "en"
+        } else {
+            code = guess
+        }
+        let isChinese = code?.hasPrefix("zh") == true
+        return (code.map(Locale.Language.init(identifier:)), isChinese ? chineseTarget : otherTarget)
+    }
+
+    /// Weighs each Han character like roughly three Latin letters (about one word),
+    /// so "Settings 设置" stays English while "我们用 Swift 写 App" counts as Chinese.
+    static func isMostlyHan(_ text: String) -> Bool {
+        // Kana/Hangul mixed with Han is Japanese/Korean, not Chinese.
+        if text.range(of: #"[\p{Hiragana}\p{Katakana}\p{Hangul}]"#, options: .regularExpression) != nil {
+            return false
+        }
+        let letters = text.unicodeScalars.filter(\.properties.isAlphabetic)
+        let han = Double(letters.filter(\.properties.isIdeographic).count)
+        let otherLetters = Double(letters.count) - han
+        return han > 0 && han / (han + otherLetters / 3) >= 0.5
+    }
+
+    /// Compares language and, for Chinese, script, so en vs en-GB is the same
+    /// language but zh-Hant -> zh-Hans is still a real conversion.
+    static func isSameLanguage(_ lhs: Locale.Language, _ rhs: Locale.Language) -> Bool {
+        guard lhs.languageCode == rhs.languageCode else { return false }
+        guard lhs.languageCode?.identifier == "zh" else { return true }
+        return Locale.Language(identifier: lhs.maximalIdentifier).script
+            == Locale.Language(identifier: rhs.maximalIdentifier).script
     }
 }
 

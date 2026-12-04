@@ -42,17 +42,25 @@ enum CoreServiceBridge {
     }
 
     /// Appends `next` to `session`, starting one from `first` when there is none yet.
+    /// Renders the stitched image only when asked: copying the whole long image on
+    /// every frame would dominate the cost of fast capture.
     static func appendScrollFrame(
-        _ next: CGImage, to session: ScrollStitchSession?, first: CGImage
-    ) async throws -> (session: ScrollStitchSession, image: CGImage) {
+        _ next: CGImage, to session: ScrollStitchSession?, first: CGImage, render: Bool
+    ) async throws -> (session: ScrollStitchSession, image: CGImage?) {
         let next = SendableCGImage(next)
         let first = SendableCGImage(first)
         let (session, output) = try await Task.detached(priority: .userInitiated) {
             let session = try session ?? ScrollStitchSession(first: first.image)
             try session.append(next.image)
-            return (session, SendableCGImage(try session.makeImage()))
+            return (session, render ? SendableCGImage(try session.makeImage()) : nil)
         }.value
-        return (session, output.image)
+        return (session, output?.image)
+    }
+
+    static func renderScroll(_ session: ScrollStitchSession) async throws -> CGImage {
+        try await Task.detached(priority: .userInitiated) {
+            SendableCGImage(try session.makeImage())
+        }.value.image
     }
 }
 
